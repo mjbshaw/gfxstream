@@ -125,7 +125,9 @@ void DeviceOpTracker::PollAndProcessGarbage() {
         // while processing other guest vulkan functions.
         auto firstPendingIt = mPendingGarbage.begin();
         for (; firstPendingIt != mPendingGarbage.end(); ++firstPendingIt) {
-            if (firstPendingIt->timepoint >= old && isPendingGarbageLocked(*firstPendingIt)) {
+            if ((firstPendingIt->timepoint >= old ||
+                 std::holds_alternative<std::shared_ptr<void>>(firstPendingIt->obj)) &&
+                isPendingGarbageLocked(*firstPendingIt)) {
                 break;
             }
         }
@@ -153,6 +155,8 @@ void DeviceOpTracker::PollAndProcessGarbage() {
                         mDeviceDispatch->vkDestroyImage(mDevice, arg, nullptr);
                     } else if constexpr (std::is_same_v<T, VkDeviceMemory>) {
                         mDeviceDispatch->vkFreeMemory(mDevice, arg, nullptr);
+                    } else if constexpr (std::is_same_v<T, std::shared_ptr<void>>) {
+                        // Erasing this entry drops the GPU's reference.
                     } else {
                         static_assert(always_false_v<T>, "non-exhaustive visitor!");
                     }

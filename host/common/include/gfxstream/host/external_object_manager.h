@@ -16,6 +16,7 @@
 #include <inttypes.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -139,6 +140,8 @@ struct ExternalHandleInfo {
 struct HostMemInfo {
     void* addr;
     uint32_t caching;
+    uint64_t size = 0;
+    std::shared_ptr<void> backing;
 };
 
 struct GenericDescriptorInfo {
@@ -171,7 +174,9 @@ class ExternalObjectManager {
 
     static ExternalObjectManager* get();
 
-    void addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching);
+    bool addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching,
+                    uint64_t size = 0, std::shared_ptr<void> backing = {});
+    void cancelMapping(uint32_t ctxId, uint64_t blobId, const std::shared_ptr<void>& backing);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
 
     void addBlobDescriptorInfo(uint32_t ctx_id, uint64_t blobId, BlobDescriptorValueType descriptor,

@@ -695,6 +695,14 @@ int VirtioGpuResource::Map(void** outAddress, uint64_t* outSize) {
             return -EINVAL;
         }
         auto& memory = std::get<ExternalMemoryMapping>(*mBlobMemory);
+#ifdef _WIN32
+        // WHPX maps whole pages. The resource keeps the allocation until unref.
+        const auto bytes = mCreateBlobArgs->size;
+        if (!memory.backing || !memory.addr || !bytes || bytes > memory.size ||
+            (bytes & 4095) || (reinterpret_cast<uintptr_t>(memory.addr) & 4095)) {
+            return -EINVAL;
+        }
+#endif
         hva = memory.addr;
         hvaSize = mCreateBlobArgs->size;
     } else {

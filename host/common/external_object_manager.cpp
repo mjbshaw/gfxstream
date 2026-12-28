@@ -26,16 +26,26 @@ static ExternalObjectManager* sMapping() {
 // static
 ExternalObjectManager* ExternalObjectManager::get() { return sMapping(); }
 
-void ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr,
-                                       uint32_t caching) {
+bool ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* addr,
+                                       uint32_t caching, uint64_t size,
+                                       std::shared_ptr<void> backing) {
     struct HostMemInfo info = {
         .addr = addr,
         .caching = caching,
+        .size = size,
+        .backing = std::move(backing),
     };
 
     auto key = std::make_pair(ctxId, blobId);
     std::lock_guard<std::mutex> lock(mMutex);
-    mHostMemInfos.insert(std::make_pair(key, info));
+    return mHostMemInfos.emplace(key, std::move(info)).second;
+}
+
+void ExternalObjectManager::cancelMapping(uint32_t ctxId, uint64_t blobId,
+                                          const std::shared_ptr<void>& backing) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    auto it = mHostMemInfos.find({ctxId, blobId});
+    if (it != mHostMemInfos.end() && it->second.backing == backing) mHostMemInfos.erase(it);
 }
 
 std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, uint64_t blobId) {

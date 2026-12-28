@@ -243,6 +243,8 @@ struct DirectMapState {
 // This makes it much easier to implement
 // the memory map API.
 struct MemoryInfo {
+    std::shared_ptr<void> virtioAllocation;
+    uint32_t mappingContext = 0;
     // This indicates whether the VkDecoderGlobalState needs to clean up
     // and unmap the mapped memory; only the owner of the mapped memory
     // should call unmap.
@@ -310,6 +312,7 @@ struct QueryPoolInfo {
 };
 
 struct InstanceInfo {
+    std::shared_ptr<void> virtioInstance;
     std::vector<std::string> enabledExtensionNames;
     uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
     uint32_t clientApiVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -374,6 +377,7 @@ struct ShadowSyncCommandPool {
 };
 
 struct DeviceInfo {
+    std::shared_ptr<void> virtioDevice;
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
     bool emulateTextureEtc2 = false;
