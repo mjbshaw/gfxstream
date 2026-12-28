@@ -38,7 +38,7 @@ bool ExternalObjectManager::addMapping(uint32_t ctxId, uint64_t blobId, void* ad
 
     auto key = std::make_pair(ctxId, blobId);
     std::lock_guard<std::mutex> lock(mMutex);
-    return mHostMemInfos.emplace(key, std::move(info)).second;
+    return mHostMemInfos.try_emplace(key, std::move(info)).second;
 }
 
 void ExternalObjectManager::cancelMapping(uint32_t ctxId, uint64_t blobId,
@@ -53,7 +53,7 @@ std::optional<HostMemInfo> ExternalObjectManager::removeMapping(uint32_t ctxId, 
     std::lock_guard<std::mutex> lock(mMutex);
     auto found = mHostMemInfos.find(key);
     if (found != mHostMemInfos.end()) {
-        std::optional<HostMemInfo> ret = found->second;
+        auto ret = std::move(found->second);
         mHostMemInfos.erase(found);
         return ret;
     }

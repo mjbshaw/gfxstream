@@ -239,11 +239,53 @@ struct DirectMapState {
           hasDeallocationCallback(hasDeallocationCallback) {}
 };
 
+// Windows virtio resources may outlive the decoder objects. Keep native handles and
+// driver entry points alive without retaining boxes or the decoder itself.
+struct VirtioInstance {
+    std::function<void()> destroy;
+    std::atomic<bool> abandoned{false};
+
+    ~VirtioInstance() {
+        if (!abandoned && destroy) destroy();
+    }
+};
+
+struct VirtioDevice {
+    std::shared_ptr<VirtioInstance> instance;
+    std::function<void()> destroy;
+    std::atomic<bool> abandoned{false};
+
+    void abandon() {
+        abandoned = true;
+        instance->abandoned = true;
+    }
+
+    ~VirtioDevice() {
+        if (!abandoned && destroy) destroy();
+    }
+};
+
+struct VirtioAllocation {
+    std::shared_ptr<VirtioDevice> device;
+    std::unique_ptr<gfxstream::base::HeapMemory> heap;
+    std::function<void()> release;
+
+    ~VirtioAllocation() {
+        if (!release) return;  // Registration failed. MemoryInfo still owns the allocation.
+        if (device->abandoned) {
+            // The driver may still be using imported pages after a failed wait.
+            heap.release();
+            return;
+        }
+        release();  // Free imported device memory before releasing its host heap.
+    }
+};
+
 // We always map the whole size on host.
 // This makes it much easier to implement
 // the memory map API.
 struct MemoryInfo {
-    std::shared_ptr<void> virtioAllocation;
+    std::shared_ptr<VirtioAllocation> virtioAllocation;
     uint32_t mappingContext = 0;
     // This indicates whether the VkDecoderGlobalState needs to clean up
     // and unmap the mapped memory; only the owner of the mapped memory
@@ -312,7 +354,7 @@ struct QueryPoolInfo {
 };
 
 struct InstanceInfo {
-    std::shared_ptr<void> virtioInstance;
+    std::shared_ptr<VirtioInstance> virtioInstance;
     std::vector<std::string> enabledExtensionNames;
     uint32_t apiVersion = VK_MAKE_VERSION(1, 0, 0);
     uint32_t clientApiVersion = VK_MAKE_VERSION(1, 0, 0);
@@ -377,7 +419,7 @@ struct ShadowSyncCommandPool {
 };
 
 struct DeviceInfo {
-    std::shared_ptr<void> virtioDevice;
+    std::shared_ptr<VirtioDevice> virtioDevice;
     std::unordered_map<uint32_t, std::vector<VkQueue>> queues;
     std::vector<std::string> enabledExtensionNames;
     bool emulateTextureEtc2 = false;

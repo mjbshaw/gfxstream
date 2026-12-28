@@ -140,8 +140,20 @@ struct ExternalHandleInfo {
 struct HostMemInfo {
     void* addr;
     uint32_t caching;
-    uint64_t size = 0;
+    uint64_t size;
     std::shared_ptr<void> backing;
+
+    bool canMap(uint64_t bytes) const {
+        if (!addr || !bytes || bytes > size) return false;
+#ifdef _WIN32
+        // Windows virtio maps whole host pages into the guest.
+        return backing && bytes % kPageSize == 0 && uintptr_t(addr) % kPageSize == 0;
+#else
+        return true;
+#endif
+    }
+
+    static constexpr uint64_t kPageSize = 4096;
 };
 
 struct GenericDescriptorInfo {
@@ -175,7 +187,7 @@ class ExternalObjectManager {
     static ExternalObjectManager* get();
 
     bool addMapping(uint32_t ctx_id, uint64_t blobId, void* addr, uint32_t caching,
-                    uint64_t size = 0, std::shared_ptr<void> backing = {});
+                    uint64_t size, std::shared_ptr<void> backing);
     void cancelMapping(uint32_t ctxId, uint64_t blobId, const std::shared_ptr<void>& backing);
     std::optional<HostMemInfo> removeMapping(uint32_t ctx_id, uint64_t blobId);
 

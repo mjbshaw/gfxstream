@@ -1398,7 +1398,7 @@ class VkDecoderGlobalState::Impl {
                 it->second.hostmemId = hostmemId;
                 it->second.blobId = blobId;
                 uint64_t blobIdToRestore = hostmemId ? hostmemId : blobId;
-                if (blobIdToRestore) {
+                if (blobIdToRestore && !usesBlobDescriptor(it->second)) {
                     const bool isDeferredMapping = !hostmemId;
                     if (isDeferredMapping && !it->second.virtioGpuMapped) {
                         // Allocated with VkCreateBlobGOOGLE (so blobId != 0), and on Windows
@@ -1426,11 +1426,14 @@ class VkDecoderGlobalState::Impl {
                             blobIdToRestore);
                         return false;
                     }
-                    if (existingBlobId) {
-                        ExternalObjectManager::get()->removeMapping(*ctxIdOpt, existingBlobId);
+                    if (existingBlobId && it->second.virtioGpuMapped) {
+                        ExternalObjectManager::get()->cancelMapping(
+                            it->second.mappingContext, existingBlobId, it->second.virtioAllocation);
                     }
-                    ExternalObjectManager::get()->addMapping(*ctxIdOpt, blobIdToRestore,
-                                                             it->second.ptr, it->second.caching);
+                    if (!registerVirtioMappingLocked(*ctxIdOpt, blobIdToRestore, unboxedMemory,
+                                                     it->second)) {
+                        return false;
+                    }
                 }
             }
 
@@ -11031,6 +11034,7 @@ class VkDecoderGlobalState::Impl {
             return false;
         }
 
+        if (info->virtioGpuMapped) return false;
         if (info->directMapped) {
             GFXSTREAM_ERROR("%s: memory %p is already direct mapped at gpa 0x%llx", __func__,
                             memory, (unsigned long long)info->guestPhysAddr);
@@ -11616,11 +11620,8 @@ class VkDecoderGlobalState::Impl {
         if (memoryInfo.virtioAllocation) {
             ExternalObjectManager::get()->cancelMapping(
                 memoryInfo.mappingContext, memoryInfo.hostmemId, memoryInfo.virtioAllocation);
-            prunePendingUses(memoryInfo.pendingUses);
-            if (deviceOpTracker && !memoryInfo.pendingUses.empty()) {
-                deviceOpTracker->RetainMapping(std::move(memoryInfo.pendingUses),
-                                               memoryInfo.virtioAllocation);
-            }
+            // Only shadow images record pending uses. Their ColorBuffers use descriptors.
+            assert(memoryInfo.pendingUses.empty());
             memoryInfo.virtioAllocation.reset();
             return;
         }
@@ -12391,6 +12392,80 @@ class VkDecoderGlobalState::Impl {
         return VK_SUCCESS;
     }
 
+    bool usesBlobDescriptor(const MemoryInfo& info) {
+        return info.boundColorBuffer || getFeatures().ExternalBlob.enabled() ||
+               (info.sharedMemory && (getFeatures().SystemBlob.enabled() ||
+                                      getFeatures().VulkanAllocateHostVisibleAsUdmabuf.enabled()));
+    }
+
+    bool registerVirtioMappingLocked(uint32_t ctxId, uint64_t blobId, VkDeviceMemory memory,
+                                     MemoryInfo& info) REQUIRES(mMutex) {
+        if (!info.ptr || !info.size || uintptr_t(info.ptr) % HostMemInfo::kPageSize ||
+            info.sharedMemory || info.directMapped || info.boundColorBuffer || info.freeing) {
+            return false;
+        }
+        auto* manager = ExternalObjectManager::get();
+#ifdef _WIN32
+        // Snapshot replay may already have established ownership under a temporary ID.
+        if (!info.virtioAllocation) {
+            const auto device = info.device;
+            auto* dev = gfxstream::base::find(mDeviceInfo, device);
+            if (!dev) return false;
+            auto* vk = dispatch_VkDevice(dev->boxed);
+            if (!vk || !vk->vkFreeMemory || !vk->vkDestroyDevice ||
+                (info.needUnmap && !vk->vkUnmapMemory)) return false;
+
+            if (!dev->virtioDevice) {
+                auto* phys = gfxstream::base::find(mPhysdevInfo, dev->physicalDevice);
+                if (!phys) return false;
+                auto* inst = gfxstream::base::find(mInstanceInfo, phys->instance);
+                if (!inst) return false;
+                if (!inst->virtioInstance) {
+                    auto* ivk = dispatch_VkInstance(inst->boxed);
+                    if (!ivk || !ivk->vkDestroyInstance) return false;
+                    inst->virtioInstance = std::make_shared<VirtioInstance>();
+                    inst->virtioInstance->destroy =
+                        [handle = phys->instance, destroy = ivk->vkDestroyInstance] {
+                            destroy(handle, nullptr);
+                        };
+                }
+                dev->virtioDevice = std::make_shared<VirtioDevice>();
+                dev->virtioDevice->instance = inst->virtioInstance;
+                dev->virtioDevice->destroy = [device, destroy = vk->vkDestroyDevice] {
+                    AutoLock lock(*graphicsDriverLock());
+                    destroy(device, nullptr);
+                };
+            }
+
+            auto owner = std::make_shared<VirtioAllocation>();
+            owner->device = dev->virtioDevice;
+            if (!manager->addMapping(ctxId, blobId, info.ptr, info.caching, info.size, owner)) {
+                return false;
+            }
+            // This strong reference prevents final release during the handoff.
+            if (info.heapMemory) {
+                owner->heap = std::make_unique<gfxstream::base::HeapMemory>(
+                    std::move(*info.heapMemory));
+                info.heapMemory.reset();
+            }
+            owner->release = [device, memory, unmap = info.needUnmap ? vk->vkUnmapMemory : nullptr,
+                              freeMemory = vk->vkFreeMemory] {
+                if (unmap) unmap(device, memory);
+                freeMemory(device, memory, nullptr);
+            };
+            info.virtioAllocation = std::move(owner);
+        } else
+#endif
+        {
+            if (!manager->addMapping(ctxId, blobId, info.ptr, info.caching, info.size,
+                                     info.virtioAllocation)) return false;
+        }
+        info.mappingContext = ctxId;
+        info.virtioGpuMapped = true;
+        info.hostmemId = blobId;
+        return true;
+    }
+
     VkResult vkGetBlobInternal(Boxed<VkDevice> boxed_device, VkDeviceMemory memory, uint64_t hostBlobId) {
         auto device = unbox_VkDevice(boxed_device);
         auto vk = dispatch_VkDevice(boxed_device);
@@ -12406,15 +12481,15 @@ class VkDecoderGlobalState::Impl {
 
         auto* info = gfxstream::base::find(mMemoryInfo, memory);
         if (!info || info->device != device) return VK_ERROR_OUT_OF_HOST_MEMORY;
-        if (info->virtioAllocation) return VK_ERROR_MEMORY_MAP_FAILED;
+        if (info->virtioGpuMapped) return VK_ERROR_MEMORY_MAP_FAILED;
 
         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
         if (!deviceInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-        if (hostBlobId) {
-            info->hostmemId = hostBlobId;
-        } else {
-            hostBlobId = info->blobId;
+        const bool allocatedHostId = hostBlobId != 0;
+        if (!hostBlobId) hostBlobId = info->blobId;
+        if (!usesBlobDescriptor(*info) && (info->directMapped || info->freeing || info->sharedMemory)) {
+            return VK_ERROR_MEMORY_MAP_FAILED;
         }
 
         const bool trackForCoherentSync =
@@ -12490,75 +12565,22 @@ class VkDecoderGlobalState::Impl {
                 exportedMemory.streamHandleType, info->caching,
                 std::optional<VulkanInfo>(vulkanInfo));
         } else {
-            if (!info->needUnmap) {
-                VkResult mapResult = vk->vkMapMemory(device, memory, 0, info->size, 0, &info->ptr);
-                if (mapResult != VK_SUCCESS) {
+            // An imported heap already supplies a host pointer and needs no Vulkan unmap.
+            if (!info->ptr) {
+                void* ptr = nullptr;
+                if (vk->vkMapMemory(device, memory, 0, info->size, 0, &ptr) != VK_SUCCESS) {
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-
+                info->ptr = ptr;
                 info->needUnmap = true;
             }
 
-            constexpr uint64_t kPageSizeforBlob = 4096;
-            constexpr uint64_t kPageMaskForBlob = ~(0xfff);
-            uint64_t hva = (uint64_t)(uintptr_t)(info->ptr);
-            uint64_t alignedHva = hva & kPageMaskForBlob;
-
-            if (hva != alignedHva) {
-                GFXSTREAM_ERROR(
-                    "%s: vkMapMemory failed, cannot map memory to a page-size (0x%" PRIx64
-                    ") aligned host virtual address:%p "
-                    "using the aligned host virtual address:%p. The underlying resources "
-                    "using this blob may be corrupted/offset.",
-                    __func__, kPageSizeforBlob, hva, alignedHva);
-
-                // We cannot continue and add mapping for this unaligned mapping, better
-                // to return an error here, as it may cause crashes otherwise.
-                return VK_ERROR_OUT_OF_HOST_MEMORY;
-            }
-#ifdef _WIN32
-            // The guest can release its Vulkan objects before Crosvm removes the WHPX mapping.
-            // Keep the native parents and entry points alive independently of the decoder boxes.
-            if (!info->ptr || info->heapMemory || info->sharedMemory || info->directMapped ||
-                !vk->vkUnmapMemory || !vk->vkFreeMemory || !vk->vkDestroyDevice) {
+            if (!registerVirtioMappingLocked(virtioGpuContextId, hostBlobId, memory, *info)) {
                 return VK_ERROR_MEMORY_MAP_FAILED;
             }
-            if (!deviceInfo->virtioDevice) {
-                auto* phys = gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice);
-                if (!phys) return VK_ERROR_MEMORY_MAP_FAILED;
-                auto* instance = gfxstream::base::find(mInstanceInfo, phys->instance);
-                if (!instance) return VK_ERROR_MEMORY_MAP_FAILED;
-                if (!instance->virtioInstance) {
-                    auto* ivk = dispatch_VkInstance(instance->boxed);
-                    if (!ivk || !ivk->vkDestroyInstance) return VK_ERROR_MEMORY_MAP_FAILED;
-                    instance->virtioInstance = std::shared_ptr<void>(
-                        phys->instance, [destroy = ivk->vkDestroyInstance](VkInstance handle) {
-                            destroy(handle, nullptr);
-                        });
-                }
-                deviceInfo->virtioDevice = std::shared_ptr<void>(
-                    device, [parent = instance->virtioInstance, destroy = vk->vkDestroyDevice](
-                                VkDevice handle) {
-                        AutoLock lock(*graphicsDriverLock());
-                        destroy(handle, nullptr);
-                    });
-            }
-            info->virtioAllocation = std::shared_ptr<void>(
-                info->ptr, [parent = deviceInfo->virtioDevice, device, memory,
-                            unmap = vk->vkUnmapMemory, release = vk->vkFreeMemory](void*) {
-                    unmap(device, memory);
-                    release(device, memory, nullptr);
-                });
-            info->mappingContext = virtioGpuContextId;
-#endif
-            if (!ExternalObjectManager::get()->addMapping(virtioGpuContextId, hostBlobId,
-                    info->ptr, info->caching, info->size, info->virtioAllocation)) {
-                return VK_ERROR_MEMORY_MAP_FAILED;
-            }
-            info->virtioGpuMapped = true;
-            info->hostmemId = hostBlobId;
         }
 
+        if (allocatedHostId) info->hostmemId = hostBlobId;
         if (trackForCoherentSync && info->ptr) {
             trackEmulatedCoherentMemoryLocked(device, memory);
         }
@@ -12576,8 +12598,9 @@ class VkDecoderGlobalState::Impl {
                                                  VkDeviceMemory memory, uint64_t* pAddress,
                                                  uint64_t* pSize, uint64_t* pHostmemId) {
         uint64_t hostBlobId = mNextHostBlobId++;
-        *pHostmemId = hostBlobId;
-        return vkGetBlobInternal(boxed_device, memory, hostBlobId);
+        const VkResult result = vkGetBlobInternal(boxed_device, memory, hostBlobId);
+        if (result == VK_SUCCESS) *pHostmemId = hostBlobId;
+        return result;
     }
 
     VkResult on_vkFreeMemorySyncGOOGLE(gfxstream::base::BumpPool* pool,
@@ -18263,7 +18286,13 @@ class VkDecoderGlobalState::Impl {
                     "Cannot destroy Vulkan device and objects. "
                     "vkDeviceWaitIdle failed with %s [%d].",
                     string_VkResult(res), res);
+                if (deviceInfo.virtioDevice) deviceInfo.virtioDevice->abandon();
                 for (auto& [memory, memoryInfo] : deviceObjects.memories) {
+                    if (memoryInfo.virtioAllocation) {
+                        ExternalObjectManager::get()->cancelMapping(
+                            memoryInfo.mappingContext, memoryInfo.hostmemId,
+                            memoryInfo.virtioAllocation);
+                    }
                     if (memoryInfo.directMapped) {
                         unmapDirectMappedMemory(memoryInfo);
                     }

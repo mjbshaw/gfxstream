@@ -73,9 +73,6 @@ class DeviceOpTracker {
     // memory can be freed once the waitable(s) have finished.
     void AddPendingGarbage(DeviceOpWaitable waitable, VkDeviceMemory memory);
     void AddPendingGarbage(std::vector<DeviceOpWaitable> waitables, VkDeviceMemory memory);
-    void RetainMapping(std::vector<DeviceOpWaitable> waitables, std::shared_ptr<void> owner) {
-        AddPendingGarbageImpl(std::move(waitables), std::move(owner));
-    }
 
     // Checks for completion of previously submitted waitables and destroys dependent
     // objects.
@@ -92,8 +89,7 @@ class DeviceOpTracker {
     void OnDestroyDevice();
 
    private:
-    using GarbageObject =
-        std::variant<VkFence, VkSemaphore, VkImage, VkDeviceMemory, std::shared_ptr<void>>;
+    using GarbageObject = std::variant<VkFence, VkSemaphore, VkImage, VkDeviceMemory>;
 
     void AddPendingGarbageImpl(std::vector<DeviceOpWaitable> waitables, GarbageObject obj);
 
