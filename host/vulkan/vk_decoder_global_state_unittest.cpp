@@ -10779,6 +10779,18 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
                                                          &rawBoxedMem));
         VkDeviceMemory unboxedMem = unbox_VkDeviceMemory(Boxed<VkDeviceMemory>(rawBoxedMem));
 
+        if (!expectDescriptorExport) {
+            auto* manager = ExternalObjectManager::get();
+            auto original = std::make_shared<int>();
+            ASSERT_TRUE(manager->addMapping(kContextId, blobId, mockMapPtr, 0, 4096, original));
+            EXPECT_EQ(VK_ERROR_MEMORY_MAP_FAILED,
+                      state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
+                                                boxedDevice, unboxedMem));
+            auto entry = manager->removeMapping(kContextId, blobId);
+            ASSERT_TRUE(entry);
+            EXPECT_EQ(original, entry->backing);
+        }
+
         ASSERT_EQ(VK_SUCCESS, state->on_vkGetBlobGOOGLE(&pool, kInvalidSnapshotApiCallHandle,
                                                         boxedDevice, unboxedMem));
 
@@ -10799,6 +10811,8 @@ TEST(VkDecoderGlobalStateCoherentEmulationTest,
             auto removedMap = ExternalObjectManager::get()->removeMapping(kContextId, blobId);
             ASSERT_TRUE(removedMap.has_value());
             EXPECT_EQ(mockMapPtr, removedMap->addr);
+            EXPECT_TRUE(removedMap->canMap(4096));
+            EXPECT_FALSE(removedMap->canMap(8192));
             EXPECT_EQ(std::make_pair(blobId, blobId), savedIds[boxedMemRaw]);
         }
 
@@ -22056,7 +22070,7 @@ TEST(VkSnapshotAppFilterTest, NormalizePackageAndBinaryNames) {
     EXPECT_EQ(kMaxVulkanMetadataStringLength,
               sanitizeVulkanMetadataString(std::string(1024, 'x')).size());
     // Multi-byte UTF-8 characters must be preserved verbatim.
-    EXPECT_EQ("测试_🚀_é", sanitizeVulkanMetadataString("测试_🚀_é"));
+    EXPECT_EQ("æµ‹è¯•_ðŸš€_Ã©", sanitizeVulkanMetadataString("æµ‹è¯•_ðŸš€_Ã©"));
     // "Chromium" is shared by WebView hosts and must NOT be rewritten to com.android.chrome.
     EXPECT_EQ("Chromium", normalizeVulkanAppPackageName("Chromium"));
     // Whitespace before a subprocess ':' suffix is trimmed after stripping the suffix.

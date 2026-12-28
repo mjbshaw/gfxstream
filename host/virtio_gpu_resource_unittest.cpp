@@ -181,6 +181,21 @@ TEST(VirtioGpuFormatUtilsTest, DrmFourccToVirglFormat) {
 }
 
 #ifdef GFXSTREAM_BUILD_WITH_SNAPSHOT_FRONTEND_SUPPORT
+TEST(VirtioGpuResourceBlobOwnershipTest, RestoredOrphanMapsOwnedPages) {
+    snapshot::VirtioGpuResourceSnapshot snap;
+    snap.set_id(123);
+    snap.mutable_create_blob_args()->set_size(4096);
+    snap.mutable_external_memory_mapping()->set_blob_id(17);
+    auto resource = VirtioGpuResource::Restore(snap);
+    ASSERT_TRUE(resource);
+    void* addr = nullptr;
+    uint64_t bytes = 0;
+    ASSERT_EQ(0, resource->Map(&addr, &bytes));
+    ASSERT_NE(nullptr, addr);
+    EXPECT_EQ(4096u, bytes);
+    EXPECT_EQ(0, static_cast<uint8_t*>(addr)[4095]);
+}
+
 TEST(VirtioGpuFormatUtilsTest, ResourceGetInfoCoversColorYuvAndDepthFormats) {
     struct FormatCase {
         uint32_t virglFormat;
