@@ -15,6 +15,7 @@
 */
 
 // clang-format off
+#include <vector>
 #include "egl_os_api.h"
 // clang-format on
 
